@@ -52,6 +52,10 @@ class LforlaClient:
     def post(self, path: str, json_body: dict | None = None) -> Any:
         return self.request("POST", path, json=json_body)
 
+    def post_raw(self, path: str, content: bytes, content_type: str = "application/octet-stream") -> Any:
+        """POST a raw body (dataset upload); the API streams it to storage."""
+        return self.request("POST", path, content=content, headers={"Content-Type": content_type})
+
     # ---- High-level API methods ----
 
     def get_benchmark(self, slug: str) -> dict:

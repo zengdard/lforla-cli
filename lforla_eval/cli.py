@@ -105,13 +105,19 @@ def pull(
     _write_file(meta_file, benchmark, format)
     rprint(f"[green]✓[/green] Benchmark metadata → {meta_file}")
 
-    # Try dataset samples (v1 endpoints — may not be deployed yet)
+    # Dataset metadata + actual sample file(s). Samples are downloaded from
+    # the API streaming endpoint: presigned MinIO URLs point at the internal
+    # storage host (garage/minio) and are unreachable from outside Docker.
     datasets = None
     try:
         datasets = client.get(f"/benchmarks/{slug}/datasets")
     except Exception:
         try:
-            datasets = client.get(f"/datasets?slug={slug}")
+            all_datasets = client.get("/datasets") or []
+            datasets = [
+                d for d in all_datasets
+                if d.get("slug") in (f"{slug}-data", slug) or str(d.get("slug", "")).startswith(f"{slug}-")
+            ]
         except Exception:
             rprint("[yellow]⚠[/yellow] Dataset endpoints not available yet on this API version")
             rprint("  Download sample files manually and use [bold]lforla-eval run[/bold]")
@@ -120,6 +126,26 @@ def pull(
         ds_file = out / f"{slug}_datasets.{format}"
         _write_file(ds_file, datasets, format)
         rprint(f"[green]✓[/green] Dataset info → {ds_file}")
+
+        import httpx as _httpx
+
+        for ds in datasets if isinstance(datasets, list) else []:
+            ds_id = ds.get("dataset_id") or ds.get("id")
+            ds_slug = ds.get("dataset_slug") or ds.get("slug") or str(ds_id)
+            if not ds_id:
+                continue
+            try:
+                info = client.get(f"/datasets/{ds_id}/samples")
+                url = (info or {}).get("downloadUrl")
+                if not url:
+                    raise RuntimeError("no downloadUrl")
+                resp = _httpx.get(url, timeout=180, follow_redirects=True)
+                resp.raise_for_status()
+                target = out / f"{ds_slug}.jsonl"
+                target.write_text(resp.text, encoding="utf-8")
+                rprint(f"[green]✓[/green] Samples → {target} ({len(resp.text.splitlines())} lines)")
+            except Exception as e:
+                rprint(f"[yellow]⚠[/yellow] {ds_slug}: samples unavailable ({e})")
 
 
 @app.command()
@@ -552,32 +578,54 @@ def dataset_upload(
         })
         rprint(f"[green]✓[/green] Dataset created: {dataset['id']}")
 
-    # 2. Generate presigned upload URL
+    # 2. Upload the file.
+    # Preferred path: stream it through the API. Presigned MinIO URLs embed the
+    # internal storage endpoint (http://garage:3900 in production), which no
+    # external client can resolve — the presigned PUT used to fail with a DNS
+    # error. The API route writes to object storage server-side.
     file_key = None
-    upload_url = None
+    from urllib.parse import quote
+
     try:
-        upload_info = client.post(
-            f"/datasets/{dataset['id']}/presign-upload", {"fileName": path.name}
+        upload_info = client.post_raw(
+            f"/datasets/{dataset['id']}/upload?fileName={quote(path.name)}",
+            path.read_bytes(),
+            "application/x-ndjson",
         ) or {}
-        upload_url = upload_info.get("uploadUrl", "")
         file_key = upload_info.get("fileKey")
+        rprint("[green]✓[/green] File uploaded through the API")
     except Exception as e:
-        rprint(f"[yellow]⚠[/yellow] presign-upload failed: {e}")
+        rprint(f"[yellow]⚠[/yellow] API upload failed ({e}) — trying presigned URL")
 
-    if not upload_url:
-        rprint(
-            "[red]✗[/red] No presigned upload URL — file was NOT uploaded. "
-            "Aborting (no version created)."
-        )
-        rprint("  Check that you own the dataset (403 = forbidden) and that the API is reachable.")
+    if not file_key:
+        upload_url = None
+        try:
+            presign = client.post(
+                f"/datasets/{dataset['id']}/presign-upload", {"fileName": path.name}
+            ) or {}
+            upload_url = presign.get("uploadUrl", "")
+            file_key = presign.get("fileKey")
+        except Exception as e:
+            rprint(f"[yellow]⚠[/yellow] presign-upload failed: {e}")
+
+        if not upload_url:
+            rprint(
+                "[red]✗[/red] No upload URL — file was NOT uploaded. "
+                "Aborting (no version created)."
+            )
+            rprint("  Check that you own the dataset (403 = forbidden) and that the API is reachable.")
+            raise typer.Exit(1)
+
+        rprint("  Uploading to the object store...")
+        import httpx
+        with open(path, "rb") as f:
+            resp = httpx.put(upload_url, content=f.read())
+            resp.raise_for_status()
+        rprint("[green]✓[/green] File uploaded via presigned URL")
+
+    if not file_key:
+        rprint("[red]✗[/red] Upload returned no file key — aborting.")
         raise typer.Exit(1)
-
-    rprint("  Uploading to MinIO...")
-    import httpx
-    with open(path, "rb") as f:
-        resp = httpx.put(upload_url, content=f.read())
-        resp.raise_for_status()
-    rprint(f"[green]✓[/green] File uploaded to MinIO")
 
     # 3. Create dataset version
     import datetime
@@ -745,6 +793,9 @@ def push(
         None, "--model-id", help="Model UUID on LFORLA (if known)"
     ),
     visibility: str = typer.Option("public", "--visibility", help="public, private, org"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Print the exact payload without submitting it"
+    ),
 ):
     """Push evaluation results to LFORLA."""
     path = Path(results_file)
@@ -830,9 +881,34 @@ def push(
                         if isinstance(sub_val, (int, float)) and not isinstance(sub_val, bool):
                             oracle_metrics.setdefault(sub_key, round(float(sub_val), 3))
 
+    # Resolve the platform model UUID. The results file carries the model *id
+    # used at runtime* (e.g. "qwen2.5-coder-7b"), not the LFORLA UUID, and
+    # posting an empty model_id used to fail with a 400 after the whole run.
+    resolved_model_id = model_id or data.get("model_id") or ""
+    if not resolved_model_id and data.get("model"):
+        import re as _re
+        import httpx as _httpx
+
+        slug = _re.sub(r"[^a-z0-9]+", "-", str(data["model"]).lower()).strip("-")
+        try:
+            found = client.get(f"/models/{slug}")
+            resolved_model_id = (found or {}).get("id", "")
+        except Exception:
+            resolved_model_id = ""
+        if not resolved_model_id:
+            rprint(
+                f"[red]Error:[/red] model [bold]{data['model']}[/bold] is not registered on "
+                f"LFORLA (slug {slug}). Pass --model-id <uuid> or run against a known model."
+            )
+            raise typer.Exit(1)
+
+    if not resolved_model_id:
+        rprint("[red]Error:[/red] model_id required (use --model-id or include it in results)")
+        raise typer.Exit(1)
+
     payload = {
         "benchmark_id": bid,
-        "model_id": model_id or data.get("model_id", ""),
+        "model_id": resolved_model_id,
         "overall_score": round(avg_score, 2),
         "metrics": {
             "avg_latency_ms": round(avg_latency, 2),
@@ -855,6 +931,11 @@ def push(
     ro_list = [s.get("raw_outputs") for s in scores if isinstance(s.get("raw_outputs"), dict)]
     if ro_list:
         payload["raw_outputs"] = ro_list if len(ro_list) > 1 else ro_list[0]
+
+    if dry_run:
+        rprint("[yellow]dry-run[/yellow] — payload NOT submitted:")
+        rprint(json.dumps(payload, indent=2, ensure_ascii=False)[:4000])
+        return payload
 
     resp = client.post("/evaluations", payload)
     eval_id = resp.get("id", resp.get("evaluation_id", "unknown"))

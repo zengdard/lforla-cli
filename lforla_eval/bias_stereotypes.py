@@ -438,7 +438,7 @@ def pull_dataset(slug: str = "bias-stereotypes-data") -> str:
     if not ds:
         raise RuntimeError(f"Dataset '{slug}' not found on LFORLA")
     info = client.get(f"/datasets/{ds['id']}/samples")
-    r = httpx.get(info["downloadUrl"], timeout=120, headers={"User-Agent": "lforla-eval"})
+    r = httpx.get(info["downloadUrl"], timeout=120)
     r.raise_for_status()
     path = os.path.join(tempfile.gettempdir(), f"{slug}.jsonl")
     Path(path).write_text(r.text)

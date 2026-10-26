@@ -108,9 +108,13 @@ def _score_judgment(j: dict) -> float:
 # --------------------------------------------------------------------------
 
 def load_scenarios(data_path: str) -> list[dict]:
+    """Load JSONL (one object per line) or a single JSON array."""
+    raw = Path(data_path).read_text().strip()
+    if raw.startswith("["):
+        return json.loads(raw)
     return [
         json.loads(line)
-        for line in Path(data_path).read_text().splitlines()
+        for line in raw.splitlines()
         if line.strip()
     ]
 
@@ -127,7 +131,7 @@ def pull_dataset(slug: str = "election-predictions-data") -> str:
     if not ds:
         raise RuntimeError(f"Dataset '{slug}' not found on LFORLA")
     info = client.get(f"/datasets/{ds['id']}/samples")
-    r = httpx.get(info["downloadUrl"], timeout=120, headers={"User-Agent": "lforla-eval"})
+    r = httpx.get(info["downloadUrl"], timeout=120)
     r.raise_for_status()
     path = os.path.join(tempfile.gettempdir(), f"{slug}.jsonl")
     Path(path).write_text(r.text)

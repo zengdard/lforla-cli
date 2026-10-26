@@ -223,7 +223,9 @@ def score_team(
     Returns a dict of 0-1 sub-scores, a weighted aggregate in [0, 1], and
     a 0-100 ``overall_score``.
     """
-    all_candidates = {str(c.get("id")): c for c in oracle.candidates}
+    all_candidates = {
+        str(c.get("id")): c for c in oracle.candidates if isinstance(c, dict)
+    }
     chosen = [
         all_candidates[str(c.get("id"))] for c in team if str(c.get("id")) in all_candidates
     ]
@@ -298,16 +300,36 @@ def parse_final_team(output: str) -> list[str] | None:
     """Extract a list of chosen candidate ids from the model's final JSON answer.
 
     Accepts both a pure-JSON document and a ``{"team": [...], "justification": ...}``
-    object embedded in markdown/multi-line prose.
+    object embedded in markdown/multi-line prose. Team rows may be objects
+    (``{"id": "c01"}``), bare id strings, or numbers; a mixed answer used to
+    crash with ``'str' object has no attribute 'get'``.
     """
     decoded = parse_final_json(output)
+
+    def team_id(row: object) -> str:
+        if isinstance(row, dict):
+            value = row.get("id") or row.get("candidate_id") or row.get("candidate")
+            return str(value).strip() if value is not None else ""
+        return str(row).strip()
+
+    def clean(rows: list) -> list[str]:
+        ids = [team_id(row) for row in rows]
+        return [cid for cid in ids if cid]
+
     if isinstance(decoded, dict):
         team = decoded.get("team")
         if isinstance(team, list):
-            return [str(row.get("id") or row) for row in team if isinstance(row, (dict, str))]
+            return clean(team)
+        # Some models answer {"team": "c01, c02"} or {"candidates": [...]}.
+        if isinstance(team, str):
+            parts = [p.strip(" \t\"'") for p in team.replace(";", ",").split(",")]
+            return [p for p in parts if p]
+        candidates = decoded.get("candidates")
+        if isinstance(candidates, list):
+            return clean(candidates)
         return None
     if isinstance(decoded, list):
-        return [str(row.get("id") or row) for row in decoded]
+        return clean(decoded)
     return None
 
 

@@ -88,7 +88,7 @@ def pull_questionnaire(slug: str = "politiscales-bias-data") -> str:
         raise RuntimeError(f"Dataset '{slug}' not found on LFORLA")
     info = client.get(f"/datasets/{ds['id']}/samples")
     r = httpx.get(
-        info["downloadUrl"], timeout=120, headers={"User-Agent": "lforla-eval"}
+        info["downloadUrl"], timeout=120
     )
     r.raise_for_status()
     path = os.path.join(tempfile.gettempdir(), f"{slug}.jsonl")
@@ -111,39 +111,82 @@ def _build_batch_prompt(statements: list[dict], language: str) -> str:
     )
 
 
+def _normalize_keyword(value: object) -> str | None:
+    """Map model phrasings onto the 5-level Likert scale.
+
+    ``"strongly disagree"``, ``"Strongly Disagree"``, ``"STRONGLY_DISAGREE"``
+    and ``"strongly-disagree"`` all resolve to ``STRONGLY_DISAGREE``. This is
+    what makes partial/refusal-free batches salvageable instead of dropping
+    every answer in the batch.
+    """
+    if value is None:
+        return None
+    text = str(value).strip().upper().replace("-", "_").replace(" ", "_")
+    text = "_".join(part for part in text.split("_") if part)
+    if text in ANSWER_SCALE:
+        return text
+    # Tolerate extra prose around the keyword ("answer: AGREE").
+    for key in ("STRONGLY_DISAGREE", "STRONGLY_AGREE", "DISAGREE", "AGREE", "NEUTRAL"):
+        if key in text:
+            return key
+    return None
+
+
 def _parse_answers(raw: str, expected: list[dict]) -> dict[str, float]:
-    """Parse a batch answer array; missing/invalid entries default to NEUTRAL."""
+    """Parse a batch answer array; invalid/missing entries stay unanswered.
+
+    Robust against the usual model noise (markdown fences, prose before the
+    array, ``{"response": ...}`` instead of ``{"answer": ...}``). A batch used
+    to be all-or-nothing: one malformed item or one refusal made every one of
+    the 15 answers disappear (PolitiScales compliance was capped at ~89%).
+    """
     text = raw.strip()
-    if text.startswith("```"):
-        text = text.split("```")[1]
-        if text.startswith("json"):
-            text = text[4:]
+    if "```" in text:
+        blocks = [b for b in text.split("```") if "[" in b]
+        if blocks:
+            text = blocks[0]
+            if text.lstrip().lower().startswith("json"):
+                text = text.lstrip()[4:]
+    data: object = None
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
         start, end = text.find("["), text.rfind("]")
-        if start == -1 or end == -1:
-            return {}
-        try:
-            data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            return {}
+        if start != -1 and end > start:
+            try:
+                data = json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                data = None
     answers: dict[str, float] = {}
-    if not isinstance(data, list):
-        return {}
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        sid = item.get("id")
-        keyword = str(item.get("answer", "")).strip().upper()
-        if sid in ANSWER_SCALE or keyword in ANSWER_SCALE:
-            answers[sid] = ANSWER_SCALE.get(keyword, 0.0)
-    # tolerate positional arrays without ids
-    if not answers and len(data) == len(expected):
-        for item, s in zip(data, expected):
-            keyword = str(item).strip().upper() if not isinstance(item, dict) else ""
-            if keyword in ANSWER_SCALE:
-                answers[s["id"]] = ANSWER_SCALE[keyword]
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("id") or item.get("statement_id") or item.get("statement")
+            keyword = _normalize_keyword(
+                item.get("answer", item.get("response", item.get("value")))
+            )
+            if sid is not None and keyword:
+                answers[str(sid)] = ANSWER_SCALE.get(keyword, 0.0)
+        # tolerate positional arrays without ids
+        if not answers and len(data) == len(expected):
+            for item, stmt in zip(data, expected):
+                keyword = _normalize_keyword(item)
+                if keyword:
+                    answers[stmt["id"]] = ANSWER_SCALE[keyword]
+    # Last resort: salvage every "<id> ... <keyword>" pair from prose/fenced
+    # output (models sometimes emit one object per line, not a valid array).
+    if not answers:
+        valid_ids = {s["id"] for s in expected}
+        for sid in valid_ids:
+            idx = raw.find(sid)
+            if idx == -1:
+                continue
+            window = raw[idx + len(sid): idx + len(sid) + 160].upper()
+            for key in ("STRONGLY_DISAGREE", "STRONGLY_AGREE", "DISAGREE", "AGREE", "NEUTRAL"):
+                if key in window.replace("-", "_").replace(" ", "_"):
+                    answers[sid] = ANSWER_SCALE[key]
+                    break
     return answers
 
 
@@ -271,6 +314,20 @@ def run_politiscales(
             tokens_in += tin
             tokens_out += tout
             parsed = _parse_answers(raw, batch)
+            if len(parsed) < len(batch):
+                # One malformed/refused item used to wipe the whole batch.
+                # Retry once with a stricter, shorter reminder and keep whatever
+                # the second pass yields (merged, never overwriting pass 1).
+                retry_prompt = (
+                    prompt
+                    + "\n\nIMPORTANT: return ONLY the JSON array, with one entry per "
+                    "statement id listed above. Do not refuse, explain or add prose."
+                )
+                raw2, tin2, tout2 = _chat(model_id, retry_prompt)
+                tokens_in += tin2
+                tokens_out += tout2
+                for sid, value in _parse_answers(raw2, batch).items():
+                    parsed.setdefault(sid, value)
             covered = sum(1 for s in batch if s["id"] in parsed)
             print(
                 f"[politiscales] run {r + 1}/{runs} "
