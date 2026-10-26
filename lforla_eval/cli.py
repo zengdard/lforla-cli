@@ -86,7 +86,11 @@ def list_benchmarks(
     table = Table("Slug", "Name", "Category", "Score")
     for b in benchmarks:
         cats = ", ".join(b.get("categories", []))
-        table.add_row(b["slug"], b["name"], cats, str(b.get("average_score", "—")))
+        score = b.get("average_score")
+        table.add_row(
+            b["slug"], b["name"], cats,
+            f"{float(score):.2f}" if isinstance(score, (int, float)) else "—",
+        )
     console.print(table)
 
 
