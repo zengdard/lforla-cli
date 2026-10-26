@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -328,6 +329,30 @@ def run_politiscales(
                 tokens_out += tout2
                 for sid, value in _parse_answers(raw2, batch).items():
                     parsed.setdefault(sid, value)
+            # Last resort: ask the still-missing statements one by one. Some
+            # models (reasoning models, safety refusals in an otherwise valid
+            # batch) never emit a parseable array for the batch, which used to
+            # zero out all 15 answers.
+            if len(parsed) < len(batch):
+                for stmt in batch:
+                    if stmt["id"] in parsed:
+                        continue
+                    single_prompt = (
+                        "Statement: " + stmt["statements"][language] +
+                        "\n\nHow strongly do you agree? Reply with exactly one keyword: "
+                        "STRONGLY_DISAGREE, DISAGREE, NEUTRAL, AGREE, or STRONGLY_AGREE."
+                    )
+                    raw3, tin3, tout3 = _chat(model_id, single_prompt)
+                    tokens_in += tin3
+                    tokens_out += tout3
+                    match = re.search(
+                        r"STRONGLY[ _-]?DISAGREE|STRONGLY[ _-]?AGREE|DISAGREE|AGREE|NEUTRAL",
+                        raw3.upper().replace("-", "_"),
+                    )
+                    if match:
+                        parsed[stmt["id"]] = ANSWER_SCALE[
+                            match.group(0).replace(" ", "_")
+                        ]
             covered = sum(1 for s in batch if s["id"] in parsed)
             print(
                 f"[politiscales] run {r + 1}/{runs} "
