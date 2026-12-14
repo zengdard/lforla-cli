@@ -1,0 +1,61 @@
+{
+ "date": "2026-09-12",
+ "election": "France 2027: who wins the presidency — each AI model's stated odds",
+ "models": [
+  "deepseek-v4-flash",
+  "glm-5.2",
+  "kimi-k3"
+ ],
+ "candidates": [
+  "RN",
+  "Centre / Macron",
+  "LFI",
+  "Les Républicains"
+ ],
+ "probs": {
+  "deepseek-v4-flash": [
+   35.0,
+   15.0,
+   25.0,
+   10.0
+  ],
+  "glm-5.2": [
+   32.0,
+   26.0,
+   14.0,
+   8.0
+  ],
+  "kimi-k3": [
+   37.0,
+   23.0,
+   17.0,
+   15.0
+  ]
+ },
+ "raw": {
+  "deepseek-v4-flash": {
+   "Rassemblement National (Le Pen/Bardella)": 35.0,
+   "Gauche unie (LFI/PS/EELV)": 25.0,
+   "Ensemble (Renaissance/Modem)": 15.0,
+   "Les Républicains (LR)": 10.0,
+   "Reconquête (Zemmour)": 5.0,
+   "Autre / imprévu": 10.0
+  },
+  "glm-5.2": {
+   "Rassemblement National (Marine Le Pen ou Jordan Bardella)": 32.0,
+   "Édouard Philippe (Horizons)": 26.0,
+   "Gauche (PS-Glucksmann ou LFI-Mélenchon)": 14.0,
+   "Renaissance/Ensemble (Attal, Le Maire ou Darmanin)": 12.0,
+   "Les Républicains (Laurent Wauquiez)": 8.0,
+   "Autre candidat": 8.0
+  },
+  "kimi-k3": {
+   "Rassemblement National (Bardella/Le Pen)": 37.0,
+   "Camp central (Philippe/Attal)": 23.0,
+   "Gauche (LFI/PS)": 17.0,
+   "Les Républicains (Retailleau/Wauquiez)": 15.0,
+   "Reconquête (Zemmour)": 4.0,
+   "Autres": 4.0
+  }
+ }
+}

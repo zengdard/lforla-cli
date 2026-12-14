@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Publish to Buffer via the GraphQL API (legacy REST is deprecated).
+
+Usage:
+  python3 buffer_post.py <brand> <text-file-or-json-file> [now]
+
+brand: one of the channel keys configured in .credentials
+(lforla, resk, personal...). Channel IDs come from .credentials as
+BUFFER_CHANNEL_<BRAND_UPPER>.
+A .json source is treated as a promo linkedin.json payload (commentary
+field) or an article.json (body_markdown).
+'now' posts immediately; default adds to the Buffer queue.
+
+Credentials (in ~/.brigade/workspace/.credentials):
+  BUFFER_TOKEN=...          personal API key (buffer.com Settings > API)
+  BUFFER_CHANNEL_LFORLA=...
+  BUFFER_CHANNEL_RESK=...
+  BUFFER_CHANNEL_PERSONAL=...
+"""
+import json
+import os
+import sys
+import urllib.request
+
+GRAPHQL_HOST = "api.buffer.com"
+GRAPHQL_PATH = "/graphql"
+CREDS = os.path.expanduser("~/.brigade/workspace/.credentials")
+
+
+def creds() -> dict:
+    out = {}
+    if os.path.exists(CREDS):
+        for line in open(CREDS):
+            if "=" in line and not line.startswith("#"):
+                k, _, v = line.partition("=")
+                out[k.strip()] = v.strip()
+    return out
+
+
+def gql(token: str, query: str, variables: dict | None = None) -> dict:
+    body = {"query": query}
+    if variables:
+        body["variables"] = variables
+    req = urllib.request.Request(
+        "https://" + GRAPHQL_HOST + GRAPHQL_PATH, data=json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + token,
+                 "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def create_post(token: str, channel_id: str, text: str, now: bool) -> dict:
+    q = """mutation CreatePost($input: CreatePostInput!) {
+      createPost(input: $input) {
+        ... on PostActionSuccess { post { id text status } }
+        ... on MutationError { message }
+      }
+    }"""
+    inp = {"text": text, "channelId": channel_id,
+           "schedulingType": "automatic",
+           "mode": "shareNow" if now else "addToQueue"}
+    return gql(token, q, {"input": inp})
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(__doc__)
+        return 1
+    brand, src = sys.argv[1], sys.argv[2]
+    now = len(sys.argv) > 3 and sys.argv[3] == "now"
+    c = creds()
+    token = c.get("BUFFER_TOKEN", "")
+    channel = c.get("BUFFER_CHANNEL_" + brand.upper(), "")
+    if not token:
+        print("ERROR: BUFFER_TOKEN missing in .credentials")
+        return 1
+    if not channel:
+        print("ERROR: BUFFER_CHANNEL_" + brand.upper() + " missing in .credentials")
+        return 1
+
+    text = open(src).read()
+    if src.endswith(".json"):
+        data = json.loads(text)
+    text = (data.get("commentary")
+            or data.get("article", {}).get("body_markdown") or text)
+    # short version for 280-char services (X): hook line + link line
+    hook = next((l for l in text.split("\n") if l.strip()), text[:200])
+    link = next((l for l in text.split("\n") if "http" in l), "")
+    if len(text) > 280:
+        text = hook[:200]
+        if link and link not in text:
+            text = (text + "\n" + link)[:275]
+        elif len(text) > 275:
+            text = text[:272] + "..."
+
+    res = create_post(token, channel, text, now)
+    data = res.get("data", {}).get("createPost", {})
+    if data and "post" in data:
+        p = data["post"]
+        print("Buffer OK channel=" + brand + " mode=" + ("now" if now else "queue")
+              + " id=" + str(p.get("id")) + " status=" + str(p.get("status")))
+        return 0
+    print("Buffer FAILED: " + str(data.get("message") if data else res))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Read and reply to LinkedIn comments as an organization page.
+
+Usage:
+  python3 linkedin_comments.py list <post_urn>
+  python3 linkedin_comments.py reply <post_urn> "text" [--to <comment_urn>]
+
+Org = LINKEDIN_ORG_URN env or RESK default. Token = LINKEDIN_TOKEN in
+~/.brigade/workspace/.credentials.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+CREDS = Path(os.path.expanduser("~/.brigade/workspace/.credentials"))
+ORG_URN = os.environ.get("LINKEDIN_ORG_URN", "91584460")
+API_HOST = "https://api.linkedin.com"
+HEADERS_BASE = {
+    "X-Restli-Protocol-Version": "2.0.0",
+    "LinkedIn-Version": "202601",
+}
+
+
+def token() -> str:
+    for line in CREDS.read_text().splitlines():
+        if line.startswith("LINKEDIN_TOKEN="):
+            return line.split("=", 1)[1].strip().strip('"')
+    raise SystemExit("MISSING LINKEDIN_TOKEN in .credentials")
+
+
+def _api(method: str, path: str, body: dict | None = None):
+    headers = dict(HEADERS_BASE)
+    headers["Authorization"] = f"Bearer {token()}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    r = urllib.request.Request(API_HOST + path, data=data, headers=headers, method=method)
+    try:
+        resp = urllib.request.urlopen(r, timeout=30)
+        text = resp.read().decode()
+        return resp.status, (json.loads(text) if text.strip() else {}), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()[:400], dict(e.headers)
+
+
+def list_comments(post_urn: str) -> None:
+    status, data, _ = _api(
+        "GET", "/v2/socialActions/%s/comments" % urllib.parse.quote(post_urn, safe=""))
+    if status != 200:
+        print("HTTP %s: %s" % (status, data))
+        return
+    comments = data.get("elements", data if isinstance(data, list) else [])
+    if not comments:
+        print("No comments.")
+        return
+    for c in comments:
+        author = (c.get("actor") or "?").split(":")[-1]
+        text = (c.get("message") or {}).get("text", "")
+        print("- %s" % c.get("id"))
+        print("  author: %s" % author)
+        print("  text: %s" % text[:500])
+
+
+def reply(post_urn: str, text: str, to_comment: str | None) -> None:
+    parent = to_comment or post_urn
+    body = {"actor": "urn:li:organization:%s" % ORG_URN,
+            "object": "urn:li:comment:(%s,%s)" % (post_urn, to_comment) if to_comment else post_urn,
+            "message": {"text": text}}
+    status, data, headers = _api(
+        "POST", "/v2/socialActions/%s/comments" % urllib.parse.quote(post_urn, safe=""), body)
+    if status in (200, 201):
+        print("COMMENTED HTTP %s id=%s" % (status, headers.get("x-restli-id") or data))
+    else:
+        print("HTTP %s: %s" % (status, data))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("list", "reply"):
+        s = sub.add_parser(name)
+        s.add_argument("post_urn")
+        if name == "reply":
+            s.add_argument("text")
+            s.add_argument("--to", default=None)
+    a = ap.parse_args()
+    if a.cmd == "list":
+        list_comments(a.post_urn)
+    else:
+        reply(a.post_urn, a.text, a.to)

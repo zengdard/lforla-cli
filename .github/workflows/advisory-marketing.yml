@@ -1,0 +1,148 @@
+name: Advisory marketing
+
+# Publishes one AI-security advisory per run, in the RESK house format, with a
+# white-background card carrying the attacker prompt and the LFORLA benchmark
+# proof. Runs entirely on public data: GitHub Advisory Database for the
+# advisory, lforla.org for the benchmark scores.
+#
+# Optional steps, each skipped unless its secret is configured:
+#   LLM_API_KEY        run the LFORLA benchmark against a model before
+#                      generating, so the proof reflects a fresh run
+#   SITE_DEPLOY_TOKEN  a PAT with write access to zengdard/resk, used to commit
+#                      the page and card into the site checkout
+
+on:
+  schedule:
+    # Daily, off the hour to stay clear of the cron rush.
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      advisory:
+        description: "Force an advisory: key, CVE or GHSA (empty = daily rotation)"
+        required: false
+        type: string
+      publish_site:
+        description: "Commit the page and card into resk.fr"
+        required: false
+        default: true
+        type: boolean
+      curated_only:
+        description: "Skip live discovery, use the verified curated advisories"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisory-marketing
+  cancel-in-progress: false
+
+jobs:
+  advisory:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        # matplotlib is the optional "charts" extra: only the image renderers
+        # need it, so it stays out of the base CLI install.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[charts]"
+
+      # --- optional: refresh the benchmark the card cites -------------------
+      # Needs an LLM key because a benchmark result only exists once a model
+      # has answered. Without the secret the step is skipped and the generator
+      # reads the published scores from lforla.org instead.
+      - name: Refresh LFORLA benchmark (optional)
+        if: ${{ secrets.LLM_API_KEY != '' }}
+        continue-on-error: true
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_ENDPOINT: ${{ vars.LLM_ENDPOINT || 'https://opencode.ai/zen/v1' }}
+          LFORLA_API_KEY: ${{ secrets.LFORLA_API_KEY }}
+        run: |
+          set -e
+          echo "::notice::Running the js-3d-builder benchmark before generating the card"
+          git clone --depth 1 https://github.com/zengdard/LFORLAV2.git platform
+          cd platform
+          curl -fsSL https://bun.sh/install | bash
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun install --frozen-lockfile
+          bun scripts/run-bench-eval.ts js3d --limit 3 || \
+            echo "::warning::benchmark refresh failed; the card will cite the published scores"
+
+      # --- generate ---------------------------------------------------------
+      - name: Generate advisory post and card
+        env:
+          ADVISORY: ${{ inputs.advisory }}
+          CURATED: ${{ inputs.curated_only }}
+        run: |
+          set -e
+          ARGS="--outdir out"
+          [ -n "$ADVISORY" ] && ARGS="$ARGS --advisory $ADVISORY"
+          [ "$CURATED" = "true" ] && ARGS="$ARGS --curated-only"
+          python promo/advisory_gen.py $ARGS
+
+      - name: Publish the post text to the run summary
+        run: |
+          {
+            echo "## Advisory published this run"
+            echo
+            cat out/advisory.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisory-${{ github.run_number }}
+          path: |
+            out/advisory.md
+            out/advisory.json
+            out/card.png
+          if-no-files-found: error
+
+      # --- optional: put it on the site -------------------------------------
+      - name: Checkout resk.fr
+        if: ${{ inputs.publish_site != false && secrets.SITE_DEPLOY_TOKEN != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: zengdard/resk
+          token: ${{ secrets.SITE_DEPLOY_TOKEN }}
+          path: site
+
+      - name: Write the page and card into the site
+        if: ${{ inputs.publish_site != false && secrets.SITE_DEPLOY_TOKEN != '' }}
+        run: |
+          set -e
+          # Rebuild from the run's own record, so the card, the post and the
+          # page describe one single advisory and no second network call can
+          # swap it for another.
+          python promo/advisory_gen.py --outdir out --reuse out/advisory.json \
+            --site-out site
+
+      - name: Commit and push
+        if: ${{ inputs.publish_site != false && secrets.SITE_DEPLOY_TOKEN != '' }}
+        working-directory: site
+        run: |
+          set -e
+          git config user.name  "resk-advisory-bot"
+          git config user.email "bot@resk.fr"
+          git add blog/ public/advisories/ blog.html
+          if git diff --cached --quiet; then
+            echo "::notice::nothing new to publish"
+            exit 0
+          fi
+          SLUG=$(python -c "import json;print(json.load(open('../out/advisory.json'))['site']['slug'])")
+          git commit -m "content(advisories): publish $SLUG"
+          git push
+          echo "::notice::Pushed. The resk.fr deploy workflow takes it from here."

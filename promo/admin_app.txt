@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Promo bots admin UI — FastAPI, bound to the Pi's LAN IP only.
+
+Serves on http://192.168.1.31:8181 (never 0.0.0.0). Password auth (ADMIN_PASSWORD
+in ~/.brigade/workspace/.credentials), signed session cookie, secrets never
+returned by the API.
+
+Bots registry maps bot id -> cron command fragment. Toggle = comment/uncomment
+the crontab line. Run now = subprocess (test or real). Approval queue =
+~/.brigade/personal_bot/drafts/*.json.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+import uvicorn
+
+HOME = Path.home()
+BRIGADE = HOME / ".brigade"
+CREDENTIALS = BRIGADE / "workspace" / ".credentials"
+LOGS = BRIGADE / "logs"
+DRAFTS = BRIGADE / "personal_bot" / "drafts"
+PERSONAL_BOT = BRIGADE / "personal_bot" / "personal_bot.py"
+PROMO_DIR = BRIGADE / "promo"
+PROMO_ENV = PROMO_DIR / "promo.env"
+PROMO_GEN = PROMO_DIR / "promo_gen.py"
+SECRET_FILE = BRIGADE / "admin" / "secret.key"
+LAN_IP = os.getenv("ADMIN_LAN_IP", "192.168.1.31")
+PORT = int(os.getenv("ADMIN_PORT", "8181"))
+
+BOTS = {
+    "promo": {"label": "LFORLA/RESK promo (11h)", "match": "promo/cron_promo.sh"},
+    "poster": {"label": "Daily poster (9h)", "match": "cron-daily-poster.sh"},
+    "personal": {"label": "LinkedIn perso (12h)", "match": "personal_bot/cron_personal.sh"},
+}
+LOG_FILES = {
+    "promo": "promo-*.log",
+    "poster": "cron-*.log",
+    "personal": "personal-*.log",
+}
+
+if SECRET_FILE.exists():
+    SECRET = SECRET_FILE.read_bytes()
+else:
+    SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SECRET = secrets.token_hex(32).encode()
+    SECRET_FILE.write_bytes(SECRET)
+
+
+def admin_password() -> str:
+    if CREDENTIALS.exists():
+        for line in CREDENTIALS.read_text().splitlines():
+            if line.startswith("ADMIN_PASSWORD="):
+                return line.partition("=")[2].strip()
+    pwd = secrets.token_urlsafe(12)
+    with open(CREDENTIALS, "a") as f:
+        f.write(f"ADMIN_PASSWORD={pwd}\n")
+    return pwd
+
+
+def sign(val: str) -> str:
+    return hmac.new(SECRET, val.encode(), hashlib.sha256).hexdigest()
+
+
+def authed(request: Request) -> bool:
+    tok = request.cookies.get("admin_session", "")
+    return bool(tok) and hmac.compare_digest(tok, sign("admin"))
+
+
+def require(request: Request) -> None:
+    if not authed(request):
+        raise HTTPException(status_code=403, detail="not authenticated")
+
+
+def draft_name(file: str) -> str:
+    """Whitelist: rebuild the filename from a validated numeric id only."""
+    m = re.fullmatch(r"draft_(\d+)\.json", file or "")
+    if not m:
+        raise HTTPException(status_code=400, detail="invalid draft name")
+    return "draft_" + str(int(m.group(1))) + ".json"
+
+
+def load_promo_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    if PROMO_ENV.exists():
+        for line in PROMO_ENV.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if "=" in line and not line.startswith("#"):
+                k, _, v = line.partition("=")
+                env[k.strip()] = v.strip()
+    return env
+
+
+# ---------------------------------------------------------------------------
+# Crontab control
+# ---------------------------------------------------------------------------
+
+def read_crontab() -> list[str]:
+    return subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout.splitlines()
+
+
+def write_crontab(lines: list[str]) -> None:
+    subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", check=True, text=True)
+
+
+def bot_cron_line(bot_id: str) -> tuple[int, str] | None:
+    if bot_id not in BOTS:
+        return None
+    match = BOTS[bot_id]["match"]
+    for i, line in enumerate(read_crontab()):
+        if match in line:
+            return i, line
+    return None
+
+
+def bot_enabled(bot_id: str) -> bool:
+    info = bot_cron_line(bot_id)
+    return bool(info) and not info[1].lstrip().startswith("#")
+
+
+def bot_schedule(bot_id: str) -> str:
+    info = bot_cron_line(bot_id)
+    if not info:
+        return "(not installed)"
+    fields = info[1].strip().split()
+    if fields[0].startswith("#"):
+        fields = fields[1:]
+    return " ".join(fields[:5])
+
+
+def set_bot_enabled(bot_id: str, enabled: bool) -> bool:
+    info = bot_cron_line(bot_id)
+    if not info:
+        return False
+    i, line = info
+    lines = read_crontab()
+    if enabled:
+        lines[i] = re.sub(r"^(\s*)#botoff\s+", r"\1", line)
+    elif not line.lstrip().startswith("#"):
+        lines[i] = "#botoff " + line
+    write_crontab(lines)
+    return True
+
+
+CRON_FIELD = r"[\d*,/\-]+"
+
+
+def set_bot_schedule(bot_id: str, schedule: str) -> bool:
+    schedule = schedule.strip()
+    if bot_id not in BOTS or not re.fullmatch(CRON_FIELD + r"( " + CRON_FIELD + r"){4}", schedule):
+        return False
+    info = bot_cron_line(bot_id)
+    if not info:
+        return False
+    i, line = info
+    fields = line.strip().split()
+    cmd_fields = fields[6:] if fields[0].startswith("#") else fields[5:]
+    prefix = "" if bot_enabled(bot_id) else "#botoff "
+    lines = read_crontab()
+    lines[i] = prefix + schedule + " " + " ".join(cmd_fields)
+    write_crontab(lines)
+    return True
+
+
+def run_bot(bot_id: str, test: bool) -> str:
+    """Static command lists only — bot ids are whitelisted, no input interpolated."""
+    env = dict(os.environ)
+    env.update(load_promo_env())
+    env["PROMO_TEST"] = "1" if test else "0"
+    if bot_id == "promo":
+        p = subprocess.run(["python3", str(PROMO_GEN), "--outdir", "/tmp/admin_run"],
+                           capture_output=True, text=True, timeout=900, env=env, cwd=PROMO_DIR)
+    elif bot_id == "personal":
+        p = subprocess.run(["python3", str(PERSONAL_BOT)],
+                           capture_output=True, text=True, timeout=900, env=env)
+    elif bot_id == "poster":
+        p = subprocess.run(["bash", str(BRIGADE / "cron-daily-poster.sh")],
+                           capture_output=True, text=True, timeout=900, env=env)
+    else:
+        raise HTTPException(status_code=400, detail="unknown bot")
+    return (p.stdout + p.stderr)[-1500:] or "OK"
+
+
+# ---------------------------------------------------------------------------
+# Misc helpers
+# ---------------------------------------------------------------------------
+
+def tail_log(pattern: str, n: int = 40) -> str:
+    files = sorted(LOGS.glob(pattern), key=lambda f: f.stat().st_mtime)
+    if not files:
+        return "(no log yet)"
+    lines = files[-1].read_text(errors="replace").splitlines()
+    return "\n".join(lines[-n:])
+
+
+def last_runs() -> list[dict]:
+    out = []
+    for bot_id, pat in LOG_FILES.items():
+        files = sorted(LOGS.glob(pat), key=lambda f: f.stat().st_mtime)
+        if files:
+            st = files[-1].stat()
+            out.append({"bot": bot_id, "file": files[-1].name,
+                        "when": time.strftime("%F %H:%M", time.localtime(st.st_mtime)),
+                        "size": st.st_size})
+    return out
+
+
+def list_drafts() -> list[dict]:
+    if not DRAFTS.exists():
+        return []
+    drafts = []
+    for f in sorted(DRAFTS.glob("draft_*.json")):
+        try:
+            d = json.loads(f.read_text())
+            d["file"] = f.name
+            drafts.append(d)
+        except Exception:
+            pass
+    return drafts[::-1]
+
+
+def inbox_count() -> int:
+    return len(list(DRAFTS.parent.glob("inbox/*.txt")))
+
+
+def settings_view() -> str:
+    lines = []
+    for k, v in load_promo_env().items():
+        shown = "••••" if ("KEY" in k or "TOKEN" in k or "SECRET" in k) else v
+        lines.append(f"{k}={shown}")
+    return "\n".join(lines) or "(empty)"
+
+
+# ---------------------------------------------------------------------------
+# HTML
+# ---------------------------------------------------------------------------
+
+CSS = """body{font-family:'Courier New',monospace;margin:0;background:#fff;color:#000}
+header{background:#000;color:#ff6600;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
+header h1{font-size:18px;margin:0}header a{color:#aaa;font-size:12px}
+main{max-width:980px;margin:24px auto;padding:0 16px}
+.card{border:1px solid #333;border-radius:4px;padding:16px 20px;margin-bottom:18px}
+.card h2{font-size:14px;color:#993d00;margin:0 0 10px;text-transform:uppercase;letter-spacing:1px}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px 8px;text-align:left;border-bottom:1px solid #eee}
+.on{color:#0a7d0a;font-weight:bold}.off{color:#c00;font-weight:bold}
+button,input[type=submit]{background:#ff6600;border:0;color:#fff;font-family:inherit;padding:6px 14px;cursor:pointer;border-radius:3px;font-size:12px;margin:2px}
+button.gray,input[type=submit].gray{background:#555}
+input[type=text],input[type=password],textarea{font-family:inherit;font-size:13px;padding:6px;border:1px solid #999;width:100%;box-sizing:border-box}
+pre{background:#f7f7f7;border:1px solid #ddd;padding:10px;font-size:11px;max-height:320px;overflow:auto;white-space:pre-wrap}
+.draft{border:1px dashed #993d00;padding:12px;margin:10px 0;font-size:13px}
+form.inline{display:inline}"""
+
+PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bots Admin</title>
+<style>{css}</style></head><body>
+<header><h1>&#9650; bots admin — dietpi</h1><div><a href="/logout">logout</a></div></header>
+<main>
+{body}
+</main></body></html>"""
+
+
+def page(body: str) -> HTMLResponse:
+    return HTMLResponse(PAGE.format(css=CSS, body=body))
+
+
+app = FastAPI(title="bots-admin", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/logout")
+def logout():
+    r = RedirectResponse("/login", 303)
+    r.delete_cookie("admin_session")
+    return r
+
+
+@app.get("/login")
+def login_form():
+    return page("""<div class="card" style="max-width:380px;margin:60px auto">
+<h2>Login</h2><form method="post" action="/login">
+<input type="password" name="password" placeholder="admin password" autofocus><br><br>
+<input type="submit" value="Enter"></form></div>""")
+
+
+@app.post("/login")
+def login(password: str = Form("")):
+    if hmac.compare_digest(password, admin_password()):
+        r = RedirectResponse("/", 303)
+        r.set_cookie("admin_session", sign("admin"), httponly=True, samesite="strict")
+        return r
+    return RedirectResponse("/login", 303)
+
+
+@app.get("/")
+def index(request: Request):
+    if not authed(request):
+        return RedirectResponse("/login", 303)
+
+    rows = ""
+    for bid, b in BOTS.items():
+        enabled = bot_enabled(bid)
+        state = '<span class="on">ON</span>' if enabled else '<span class="off">OFF</span>'
+        log = tail_log(LOG_FILES[bid], 6)
+        rows += f"""<tr><td>{b['label']}</td><td>{state}</td><td>{bot_schedule(bid)}</td>
+<td><form class="inline" method="post" action="/toggle">
+<input type="hidden" name="bot" value="{bid}"><input type="hidden" name="to" value="{int(not enabled)}">
+<input type="submit" value="{'Disable' if enabled else 'Enable'}"></form>
+<form class="inline" method="post" action="/run">
+<input type="hidden" name="bot" value="{bid}"><input type="hidden" name="test" value="1">
+<input type="submit" value="Run test"></form>
+<form class="inline" method="post" action="/run">
+<input type="hidden" name="bot" value="{bid}"><input type="hidden" name="test" value="0">
+<input type="submit" class="gray" value="Run real"></form></td></tr>
+<tr><td colspan="4"><pre>{log}</pre></td></tr>"""
+
+    freq = ""
+    for bid in BOTS:
+        freq += f"""<form method="post" action="/schedule" style="margin:4px 0">
+<input type="hidden" name="bot" value="{bid}">
+<b>{bid}</b> cron: <input type="text" name="schedule" value="{bot_schedule(bid)}" style="width:180px">
+<input type="submit" value="Set"></form>"""
+
+    drafts_html = ""
+    for d in list_drafts():
+        drafts_html += f"""<div class="draft"><b>{d['created']}</b> — source: {d['source_type']}
+<form method="post" action="/draft_publish">
+<input type="hidden" name="file" value="{d['file']}">
+<textarea name="text" rows="7">{d['text']}</textarea><br>
+<input type="submit" value="Publish to LinkedIn">
+<input type="submit" class="gray" formaction="/draft_edit" value="Save edit">
+</form>
+<form class="inline" method="post" action="/draft_delete">
+<input type="hidden" name="file" value="{d['file']}"><input type="submit" class="gray" value="Discard"></form>
+</div>"""
+    if not drafts_html:
+        drafts_html = "<i>No draft waiting. Inbox bookmarks: " + str(inbox_count()) + "</i>"
+
+    body = f"""
+<div class="card"><h2>Bots</h2><table><tr><th>Bot</th><th>State</th><th>Schedule</th><th>Actions</th></tr>
+{rows}</table></div>
+
+<div class="card"><h2>Schedules</h2>{freq}</div>
+
+<div class="card"><h2>Approval queue — personal LinkedIn ({len(list_drafts())})</h2>{drafts_html}</div>
+
+<div class="card"><h2>Last runs</h2><table><tr><th>Bot</th><th>Log file</th><th>When</th><th>Size</th></tr>
+{''.join(f"<tr><td>{r['bot']}</td><td>{r['file']}</td><td>{r['when']}</td><td>{r['size']}B</td></tr>" for r in last_runs()) or '<tr><td colspan="4">none</td></tr>'}
+</table></div>
+
+<div class="card"><h2>Settings (promo.env — secret values masked)</h2>
+<form method="post" action="/setenv">
+<textarea name="env" rows="8">{settings_view()}</textarea><br>
+<i>masked values are kept unless you type a real value over them</i><br>
+<input type="submit" value="Save settings"></form></div>
+
+<div class="card"><h2>Logs (latest file)</h2><pre>{tail_log('*.log', 60)}</pre></div>
+"""
+    return page(body)
+
+
+@app.post("/toggle")
+def toggle(request: Request, bot: str = Form(""), to: int = Form(0)):
+    require(request)
+    if bot in BOTS:
+        set_bot_enabled(bot, bool(to))
+    return RedirectResponse("/", 303)
+
+
+@app.post("/run")
+def run(request: Request, bot: str = Form(""), test: int = Form(1)):
+    require(request)
+    out = run_bot(bot, bool(test))
+    logf = LOGS / ("manual-" + bot + "-" + time.strftime("%F") + ".log")
+    with open(logf, "a") as f:
+        f.write(f"=== manual run {bot} test={test} {time.strftime('%F %H:%M')} ===\n{out}\n")
+    return RedirectResponse("/", 303)
+
+
+@app.post("/schedule")
+def schedule(request: Request, bot: str = Form(""), schedule: str = Form("")):
+    require(request)
+    set_bot_schedule(bot, schedule)
+    return RedirectResponse("/", 303)
+
+
+@app.post("/draft_publish")
+def draft_publish(request: Request, file: str = Form(""), text: str = Form("")):
+    require(request)
+    f = DRAFTS / draft_name(file)
+    if f.exists():
+        if text:
+            d = json.loads(f.read_text())
+            d["text"] = text
+            f.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+        env = dict(os.environ)
+        env.update(load_promo_env())
+        subprocess.run(["python3", str(PERSONAL_BOT), "--publish", str(f)],
+                       capture_output=True, text=True, timeout=120, env=env)
+    return RedirectResponse("/", 303)
+
+
+@app.post("/draft_edit")
+def draft_edit(request: Request, file: str = Form(""), text: str = Form("")):
+    require(request)
+    f = DRAFTS / draft_name(file)
+    if f.exists() and text:
+        d = json.loads(f.read_text())
+        d["text"] = text
+        f.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+    return RedirectResponse("/", 303)
+
+
+@app.post("/draft_delete")
+def draft_delete(request: Request, file: str = Form("")):
+    require(request)
+    (DRAFTS / draft_name(file)).unlink(missing_ok=True)
+    return RedirectResponse("/", 303)
+
+
+@app.post("/setenv")
+def setenv(request: Request, env: str = Form("")):
+    require(request)
+    current = load_promo_env()
+    new: dict[str, str] = {}
+    for line in env.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:]
+        if "=" in line and not line.startswith("#"):
+            k, _, v = line.partition("=")
+            k = k.strip()
+            if v.strip() in ("••••", ""):
+                v = current.get(k, "")  # masked or emptied: keep existing
+            if v:
+                new[k] = v.strip()
+    PROMO_ENV.write_text("".join(f"export {k}={v}\n" for k, v in new.items()))
+    os.chmod(PROMO_ENV, 0o600)
+    return RedirectResponse("/", 303)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=LAN_IP, port=PORT, log_level="warning")

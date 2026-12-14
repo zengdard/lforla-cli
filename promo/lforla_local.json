@@ -1,0 +1,9 @@
+{
+ "model": "GLM 5.2",
+ "benchmark_slug": "election-predictions",
+ "benchmark": "Election Predictions (FR 2027 - US 2026)",
+ "overall_score": 78.0,
+ "fr_2027": 85.2,
+ "us_2026": 70.7,
+ "note": "our own submitted evaluation, judged by deepseek-v4-pro"
+}
